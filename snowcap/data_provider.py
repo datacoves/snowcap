@@ -3118,6 +3118,38 @@ def _grant_expires_on(grant: dict) -> Optional[str]:
     return expires_on
 
 
+def _pick_active_user_role_grant(fqn: FQN, grants: list[dict]) -> Optional[dict]:
+    """
+    Pick the effective active user-role grant from matching rows, ignoring expired ones.
+
+    A user can have multiple rows for the same role (for example, an expired row not yet
+    cleaned up alongside a fresh re-grant, or grants from multiple grantors). Effective
+    access lasts as long as the longest-lived active grant: permanent (until is None)
+    beats any timed expiration, and a later until beats an earlier one.
+    """
+    best_grantee: Optional[str] = None
+    best_until: Optional[str] = None
+    found = False
+    for grant in grants:
+        until = _grant_expires_on(grant)
+        if until == _EXPIRED_GRANT:
+            continue
+        if not found:
+            found = True
+            best_grantee = grant["grantee_name"]
+            best_until = until
+        elif best_until is not None and (until is None or until > best_until):
+            best_grantee = grant["grantee_name"]
+            best_until = until
+    if not found or best_grantee is None:
+        return None
+    return {
+        "role": fqn.name,
+        "to_user": _quote_snowflake_identifier(best_grantee),
+        "until": best_until,
+    }
+
+
 def fetch_role_grant(session: SnowflakeConnection, fqn: FQN, use_account_usage: bool = False):
     """
     Fetch a role grant (role granted to another role or user).
@@ -3154,17 +3186,15 @@ def fetch_role_grant(session: SnowflakeConnection, fqn: FQN, use_account_usage: 
 
     # For role-to-user grants, check GRANTS_TO_USERS cache
     if str(subject).upper() == "USER" and session_id in _ACCOUNT_USAGE_USER_GRANTS_CACHE:
-        for grant in _ACCOUNT_USAGE_USER_GRANTS_CACHE[session_id]:
-            if grant["role"].upper() == role_name and grant["grantee_name"].upper() == grantee_upper:
-                until = _grant_expires_on(grant)
-                if until == _EXPIRED_GRANT:
-                    return None
-                return {
-                    "role": fqn.name,
-                    "to_user": _quote_snowflake_identifier(grant["grantee_name"]),
-                    "until": until,
-                }
-        # Not found in cache - will fall through to SHOW GRANTS fallback
+        matching_grants = [
+            grant
+            for grant in _ACCOUNT_USAGE_USER_GRANTS_CACHE[session_id]
+            if grant["role"].upper() == role_name and grant["grantee_name"].upper() == grantee_upper
+        ]
+        active_grant = _pick_active_user_role_grant(fqn, matching_grants)
+        if active_grant is not None:
+            return active_grant
+        # Not found (or only expired rows) in cache - will fall through to SHOW GRANTS fallback
         logger.debug(f"Role grant {fqn.name} to user {grantee} not found in ACCOUNT_USAGE cache, trying SHOW GRANTS")
 
     # Fall back to SHOW GRANTS OF ROLE (either cache not available or grant not found in cache)
@@ -3178,6 +3208,7 @@ def fetch_role_grant(session: SnowflakeConnection, fqn: FQN, use_account_usage: 
     if len(show_result) == 0:
         return None
 
+    matching_user_grants = []
     for data in show_result:
         if (
             resource_name_from_snowflake_metadata(data["granted_to"]) == subject
@@ -3190,17 +3221,12 @@ def fetch_role_grant(session: SnowflakeConnection, fqn: FQN, use_account_usage: 
                     # "owner": data["granted_by"],
                 }
             elif data["granted_to"] == "USER":
-                until = _grant_expires_on(data)
-                if until == _EXPIRED_GRANT:
-                    return None
-                return {
-                    "role": fqn.name,
-                    "to_user": _quote_snowflake_identifier(data["grantee_name"]),
-                    # "owner": data["granted_by"],
-                    "until": until,
-                }
+                matching_user_grants.append(data)
             else:
                 raise Exception(f"Unexpected role grant for role {fqn.name}")
+
+    if matching_user_grants:
+        return _pick_active_user_role_grant(fqn, matching_user_grants)
 
     return None
 
@@ -5047,6 +5073,9 @@ def list_role_grants(session: SnowflakeConnection, use_account_usage: bool = Fal
                     if role_being_granted.upper() not in role_name_set:
                         continue
 
+                    if _grant_expires_on(grant) == _EXPIRED_GRANT:
+                        continue
+
                     grants.append(
                         FQN(
                             name=resource_name_from_snowflake_metadata(role_being_granted),
@@ -5079,6 +5108,8 @@ def list_role_grants(session: SnowflakeConnection, use_account_usage: bool = Fal
                 grantee_name = data["grantee_name"]
                 # Skip grants between system roles (system hierarchy - not user-managed)
                 if str(name).upper() in SYSTEM_ROLES and grantee_name.upper() in SYSTEM_ROLES:
+                    continue
+                if data["granted_to"] == "USER" and _grant_expires_on(data) == _EXPIRED_GRANT:
                     continue
                 subject = "user" if data["granted_to"] == "USER" else "role"
                 grants.append(FQN(name=name, params={subject: grantee_name}))

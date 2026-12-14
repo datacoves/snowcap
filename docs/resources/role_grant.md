@@ -39,8 +39,8 @@ role_grants:
     to_user: jane_doe
     for_interval: 24 HOURS
   - role: oncall
-    to_user: jane_doe
-    until: "2026-01-01T00:00:00Z"
+    to_user: john_doe
+    until: "2027-01-01T00:00:00Z"
 ```
 
 ### Python
@@ -54,7 +54,7 @@ role_grant = RoleGrant(role="somerole", to_user="someuser")
 
 # Grant to User temporarily:
 role_grant = RoleGrant(role="oncall", to_user="someuser", for_interval="24 HOURS")
-role_grant = RoleGrant(role="oncall", to_user="someuser", until="2026-01-01T00:00:00Z")
+role_grant = RoleGrant(role="oncall", to_user="otheruser", until="2027-01-01T00:00:00Z")
 ```
 
 
@@ -64,7 +64,7 @@ role_grant = RoleGrant(role="oncall", to_user="someuser", until="2026-01-01T00:0
 * `to_role` (string or [Role](role.md)) - The role to receive the grant.
 * `to_user` (string or [User](user.md)) - The user to receive the grant.
 * `for_interval` (string) - How long a grant to a user lasts before expiring, e.g. `"24 HOURS"`, `"30 MINUTES"`, or `"7 DAYS"`. Snowflake reports only the absolute expiration, so the interval itself is not compared between plans: the grant keeps the window it was created with until it lapses, then the next apply re-grants it.
-* `until` (string) - When a grant to a user expires, as a timestamp with a timezone, e.g. `"2026-01-01T00:00:00Z"`. Changing it updates the expiration in place (`GRANT ROLE ... UNTIL ... RESET EXPIRATION`). Cannot be combined with `for_interval`.
+* `until` (string) - When a grant to a user expires, as a timestamp with a timezone, e.g. `"2027-01-01T00:00:00Z"`. Changing it updates the expiration in place (`GRANT ROLE ... UNTIL ... RESET EXPIRATION`). Cannot be combined with `for_interval`.
 
 **Note:** You must specify either `to_role` or `to_user`, but not both. `for_interval` and `until` can only be used with `to_user` (or `to_users`).
 

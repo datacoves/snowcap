@@ -264,12 +264,14 @@ def _parse_role_grant(sql: str):
         + pp.MatchFirst([Keyword("ROLE"), Keyword("USER")])("to_type")
         + Identifier("to")
         + pp.Opt(
-            (Keywords("FOR INTERVAL").suppress() + StringLiteral("for_interval"))
-            | (Keyword("UNTIL").suppress() + (StringLiteral | pp.Word(pp.alphanums + "-:.+"))("until"))
+            (
+                (Keywords("FOR INTERVAL").suppress() + StringLiteral("for_interval"))
+                | (Keyword("UNTIL").suppress() + (StringLiteral | pp.Word(pp.alphanums + "-:.+"))("until"))
+            )
+            # RESET EXPIRATION only matters relative to an existing grant; the desired state
+            # it leaves behind is just the expiration in the same statement.
+            + pp.Opt(Keywords("RESET EXPIRATION").suppress())
         )
-        # RESET EXPIRATION only matters relative to an existing grant; the desired state
-        # it leaves behind is just the expiration in the same statement.
-        + pp.Opt(Keywords("RESET EXPIRATION").suppress())
     )
     grant = grant.ignore(pp.c_style_comment | snowflake_sql_comment)
 

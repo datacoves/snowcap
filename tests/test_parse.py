@@ -973,6 +973,14 @@ class TestParseRoleGrantExpiration:
         result = parse_grant("GRANT ROLE oncall TO USER alice FOR INTERVAL '24 HOURS' RESET EXPIRATION")
         assert result["for_interval"] == "24 HOURS"
 
+    def test_until_reset_expiration(self):
+        result = parse_grant("GRANT ROLE oncall TO USER alice UNTIL '2026-12-01T00:00:00Z' RESET EXPIRATION")
+        assert result["until"] == "2026-12-01T00:00:00Z"
+
+    def test_standalone_reset_expiration_is_rejected(self):
+        with pytest.raises(pp.ParseException):
+            parse_grant("GRANT ROLE oncall TO USER alice RESET EXPIRATION")
+
     def test_grant_to_role_still_parses(self):
         result = parse_grant("GRANT ROLE analyst TO ROLE admin")
         assert result["to_role"] == "admin"

@@ -3147,3 +3147,60 @@ class TestRoleGrantPastUntilPlanValidation:
         assert isinstance(change, CreateResource)
 
         blueprint._raise_for_nonconforming_plan(session_ctx, plan)
+
+
+class TestRoleGrantExpirationDiffTransitions:
+    """End-to-end diff() transitions between permanent, for_interval, and until role grants."""
+
+    URN = parse_URN("urn::ABCD123:role_grant/ONCALL?user=ALICE")
+
+    @staticmethod
+    def _remote_with_grant(remote_state, until):
+        updated = dict(remote_state)
+        updated[TestRoleGrantExpirationDiffTransitions.URN] = {
+            "role": "ONCALL",
+            "to_role": None,
+            "to_user": "ALICE",
+            "for_interval": None,
+            "until": until,
+            "has_expiration": until is not None,
+        }
+        return updated
+
+    def test_active_temporary_grant_with_for_interval_has_no_diff(self, session_ctx, remote_state):
+        blueprint = Blueprint(resources=[res.RoleGrant(role="oncall", to_user="alice", for_interval="24 HOURS")])
+        manifest = blueprint.generate_manifest(session_ctx)
+        state = self._remote_with_grant(remote_state, until="2099-12-01T00:00:00Z")
+
+        plan = diff(state, manifest)
+        assert find_change_by_urn(plan, self.URN) is None
+
+    def test_permanent_to_for_interval_plans_update(self, session_ctx, remote_state):
+        blueprint = Blueprint(resources=[res.RoleGrant(role="oncall", to_user="alice", for_interval="24 HOURS")])
+        manifest = blueprint.generate_manifest(session_ctx)
+        state = self._remote_with_grant(remote_state, until=None)
+
+        plan = diff(state, manifest)
+        change = find_change_by_urn(plan, self.URN)
+        assert isinstance(change, UpdateResource)
+        assert change.delta == {"has_expiration": True}
+
+    def test_temporary_to_permanent_plans_update(self, session_ctx, remote_state):
+        blueprint = Blueprint(resources=[res.RoleGrant(role="oncall", to_user="alice")])
+        manifest = blueprint.generate_manifest(session_ctx)
+        state = self._remote_with_grant(remote_state, until="2099-12-01T00:00:00Z")
+
+        plan = diff(state, manifest)
+        change = find_change_by_urn(plan, self.URN)
+        assert isinstance(change, UpdateResource)
+        assert change.delta == {"has_expiration": False}
+
+    def test_until_change_plans_update(self, session_ctx, remote_state):
+        blueprint = Blueprint(resources=[res.RoleGrant(role="oncall", to_user="alice", until="2099-12-15T00:00:00Z")])
+        manifest = blueprint.generate_manifest(session_ctx)
+        state = self._remote_with_grant(remote_state, until="2099-12-01T00:00:00Z")
+
+        plan = diff(state, manifest)
+        change = find_change_by_urn(plan, self.URN)
+        assert isinstance(change, UpdateResource)
+        assert change.delta == {"until": "2099-12-15T00:00:00Z"}

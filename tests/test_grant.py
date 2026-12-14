@@ -1,4 +1,4 @@
-from datetime import datetime, timezone
+from datetime import date, datetime, timezone
 
 import pytest
 import yaml
@@ -1185,6 +1185,13 @@ class TestRoleGrantExpiration:
         grant = res.RoleGrant(role="oncall", to_user="alice", until="{{ var.until }}")
         grant._data.until = datetime(2026, 12, 1, 10, 0, 0)
         with pytest.raises(ValueError, match="timezone designator"):
+            grant.to_dict()
+
+    @pytest.mark.parametrize("bad_value", [date(2026, 12, 1), 12345])
+    def test_to_dict_rejects_non_timestamp_until_resolved_from_a_var(self, bad_value):
+        grant = res.RoleGrant(role="oncall", to_user="alice", until="{{ var.until }}")
+        grant._data.until = bad_value
+        with pytest.raises(ValueError, match="until must be a timestamp"):
             grant.to_dict()
 
     def test_templated_for_interval_is_normalized_after_resolution(self):

@@ -722,7 +722,7 @@ class _RoleGrant(ResourceSpec):
         # Vars resolve after __post_init__, so an until that was a template reaches
         # here as a raw string; remote state is already normalized, so both sides
         # must agree on the canonical form before a plan compares them.
-        if isinstance(until, (str, datetime)):
+        if until is not None and not isinstance(until, VarString):
             serialized["until"] = normalize_grant_expiration(until)
         for_interval = serialized.get("for_interval")
         if for_interval is not None and not isinstance(for_interval, VarString):
@@ -749,7 +749,7 @@ class RoleGrant(Resource):
             window it was created with until it lapses, at which point the next apply
             re-grants it.
         until (string): When a grant to a user expires, as a timestamp with a timezone,
-            e.g. "2026-01-01T00:00:00Z". Cannot be combined with for_interval.
+            e.g. "2027-01-01T00:00:00Z". Cannot be combined with for_interval.
 
     Python:
 
@@ -764,7 +764,7 @@ class RoleGrant(Resource):
 
         # Grant to User for a limited time (GRANT ROLE ... FOR INTERVAL / UNTIL):
         role_grant = RoleGrant(role="oncall", to_user="someuser", for_interval="24 HOURS")
-        role_grant = RoleGrant(role="oncall", to_user="someuser", until="2026-01-01T00:00:00Z")
+        role_grant = RoleGrant(role="oncall", to_user="otheruser", until="2027-01-01T00:00:00Z")
         ```
 
     Yaml:
@@ -779,8 +779,8 @@ class RoleGrant(Resource):
             to_user: someuser
             for_interval: 24 HOURS
           - role: oncall
-            to_user: someuser
-            until: "2026-01-01T00:00:00Z"
+            to_user: otheruser
+            until: "2027-01-01T00:00:00Z"
         ```
     """
 
@@ -799,7 +799,7 @@ class RoleGrant(Resource):
         to_role: Role = None,
         to_user: User = None,
         for_interval: str = None,
-        until: str = None,
+        until: Union[str, datetime] = None,
         **kwargs,
     ):
         """
