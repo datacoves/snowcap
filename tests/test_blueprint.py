@@ -72,6 +72,7 @@ from snowcap.exceptions import (
     MissingPrivilegeException,
     InvalidResourceException,
     MarkedForReplacementException,
+    MissingResourceException,
     MissingVarException,
     NonConformingPlanException,
     OrphanResourceException,
@@ -3100,7 +3101,9 @@ class TestResourceMonitorPlanning:
 
 
 class TestRoleGrantPastUntilPlanValidation:
-    """Snowflake rejects UNTIL in the past, and expired grants are absent in fetch state."""
+    """Expired `until` skips creation with a warning; setting a past `until` on a live grant raises."""
+
+    URN = parse_URN("urn::ABCD123:role_grant/ONCALL?user=ALICE")
 
     @staticmethod
     def _blueprint_and_plan(session_ctx, remote_state, until):
@@ -3108,11 +3111,28 @@ class TestRoleGrantPastUntilPlanValidation:
         manifest = blueprint.generate_manifest(session_ctx)
         return blueprint, manifest, diff(remote_state, manifest)
 
-    def test_create_role_grant_with_past_until_is_nonconforming(self, session_ctx, remote_state):
+    def test_create_role_grant_with_past_until_is_skipped_with_warning(self, session_ctx, remote_state, caplog):
         past_until = "2020-01-01T00:00:00Z"
-        blueprint, _, plan = self._blueprint_and_plan(session_ctx, remote_state, past_until)
-        change = find_change_by_urn(plan, parse_URN("urn::ABCD123:role_grant/ONCALL?user=ALICE"))
-        assert isinstance(change, CreateResource)
+        blueprint, manifest, plan = self._blueprint_and_plan(session_ctx, remote_state, past_until)
+        assert find_change_by_urn(plan, self.URN) is None
+
+        # Does not fail the blueprint plan
+        blueprint._raise_for_nonconforming_plan(session_ctx, plan)
+
+        with caplog.at_level(logging.WARNING, logger="snowcap.blueprint"):
+            blueprint._warning_for_nonconforming_plan(session_ctx, plan, manifest=manifest, remote_state=remote_state)
+
+        assert any(str(self.URN) in rec.message and past_until in rec.message for rec in caplog.records)
+
+    def test_update_role_grant_with_past_until_is_nonconforming(self, session_ctx, remote_state):
+        past_until = "2020-01-01T00:00:00Z"
+        blueprint, manifest, _ = self._blueprint_and_plan(session_ctx, remote_state, past_until)
+
+        updated_remote_state = dict(remote_state)
+        updated_remote_state[self.URN] = {**manifest[self.URN].data, "until": None, "has_expiration": False}
+        plan = diff(updated_remote_state, manifest)
+        change = find_change_by_urn(plan, self.URN)
+        assert isinstance(change, UpdateResource)
 
         with pytest.raises(NonConformingPlanException, match="expired until timestamp") as exc_info:
             blueprint._raise_for_nonconforming_plan(session_ctx, plan)
@@ -3121,32 +3141,112 @@ class TestRoleGrantPastUntilPlanValidation:
         assert past_until in str(exc_info.value)
         assert "Snowflake requires until to be in the future" in str(exc_info.value)
 
-    def test_update_role_grant_with_past_until_is_nonconforming(self, session_ctx, remote_state):
-        past_until = "2020-01-01T00:00:00Z"
-        blueprint, manifest, create_plan = self._blueprint_and_plan(session_ctx, remote_state, past_until)
-        urn = parse_URN("urn::ABCD123:role_grant/ONCALL?user=ALICE")
-        create_change = find_change_by_urn(create_plan, urn)
-        assert isinstance(create_change, CreateResource)
-
-        updated_remote_state = dict(remote_state)
-        updated_remote_state[urn] = {**manifest[urn].data, "until": None, "has_expiration": False}
-        plan = diff(updated_remote_state, manifest)
-        change = find_change_by_urn(plan, urn)
-        assert isinstance(change, UpdateResource)
-
-        with pytest.raises(NonConformingPlanException, match="expired until timestamp") as exc_info:
-            blueprint._raise_for_nonconforming_plan(session_ctx, plan)
-
-        assert str(change.urn) in str(exc_info.value)
-        assert past_until in str(exc_info.value)
-
     def test_create_role_grant_with_future_until_is_allowed(self, session_ctx, remote_state):
         future_until = (datetime.now(timezone.utc) + timedelta(days=1)).strftime(GRANT_EXPIRES_ON_FORMAT)
         blueprint, _, plan = self._blueprint_and_plan(session_ctx, remote_state, future_until)
-        change = find_change_by_urn(plan, parse_URN("urn::ABCD123:role_grant/ONCALL?user=ALICE"))
+        change = find_change_by_urn(plan, self.URN)
         assert isinstance(change, CreateResource)
 
         blueprint._raise_for_nonconforming_plan(session_ctx, plan)
+
+    def test_expired_until_skips_missing_reference_check_when_user_deleted(self, session_ctx):
+        """An already-expired until grant that is absent remotely must not fail the blueprint
+        if its referenced user or role has since been dropped."""
+        blueprint = Blueprint(
+            resources=[res.RoleGrant(role="oncall", to_user="deleted_alice", until="2020-01-01T00:00:00Z")]
+        )
+        manifest = blueprint.generate_manifest(session_ctx)
+
+        def fake_fetch(_session, urn, **_kwargs):
+            if urn.resource_type == ResourceType.ACCOUNT:
+                return {"name": "ACCOUNT", "locator": "ABCD123"}
+            return None
+
+        with (
+            patch("snowcap.blueprint.data_provider.fetch_session", return_value=session_ctx),
+            patch("snowcap.blueprint.data_provider.use_secondary_roles"),
+            patch("snowcap.blueprint.data_provider.fetch_resource", side_effect=fake_fetch),
+        ):
+            state = blueprint.fetch_remote_state(MagicMock(), manifest)
+
+        assert parse_URN("urn::ABCD123:role_grant/ONCALL?user=DELETED_ALICE") not in state
+        assert diff(state, manifest) == []
+
+    def test_future_until_still_requires_existing_user_reference(self, session_ctx):
+        future_until = (datetime.now(timezone.utc) + timedelta(days=1)).strftime(GRANT_EXPIRES_ON_FORMAT)
+        blueprint = Blueprint(resources=[res.RoleGrant(role="oncall", to_user="missing_alice", until=future_until)])
+        manifest = blueprint.generate_manifest(session_ctx)
+
+        def fake_fetch(_session, urn, **_kwargs):
+            if urn.resource_type == ResourceType.ACCOUNT:
+                return {"name": "ACCOUNT", "locator": "ABCD123"}
+            return None
+
+        with (
+            patch("snowcap.blueprint.data_provider.fetch_session", return_value=session_ctx),
+            patch("snowcap.blueprint.data_provider.use_secondary_roles"),
+            patch("snowcap.blueprint.data_provider.fetch_resource", side_effect=fake_fetch),
+            pytest.raises(MissingResourceException),
+        ):
+            blueprint.fetch_remote_state(MagicMock(), manifest)
+
+
+class TestRoleGrantMultiGrantorWarning:
+    """RESET EXPIRATION only alters grants from the executing grantor."""
+
+    URN = parse_URN("urn::ABCD123:role_grant/ONCALL?user=ALICE")
+
+    @staticmethod
+    def _remote_with_grant(remote_state, until):
+        updated = dict(remote_state)
+        updated[TestRoleGrantMultiGrantorWarning.URN] = {
+            "role": "ONCALL",
+            "to_role": None,
+            "to_user": "ALICE",
+            "for_interval": None,
+            "until": until,
+            "has_expiration": until is not None,
+        }
+        return updated
+
+    def test_warns_when_other_grantor_holds_active_grant(self, session_ctx, remote_state, caplog):
+        blueprint = Blueprint(resources=[res.RoleGrant(role="oncall", to_user="alice", until="2099-12-01T00:00:00Z")])
+        manifest = blueprint.generate_manifest(session_ctx)
+        state = self._remote_with_grant(remote_state, until=None)
+        plan = diff(state, manifest)
+        blueprint._role_grant_grantors[self.URN] = ("ACCOUNTADMIN",)
+
+        with caplog.at_level(logging.WARNING, logger="snowcap.blueprint"):
+            blueprint._warning_for_nonconforming_plan(session_ctx, plan, manifest=manifest, remote_state=state)
+
+        assert any(
+            "ACCOUNTADMIN" in rec.message and "SECURITYADMIN" in rec.message and "RESET EXPIRATION" in rec.message
+            for rec in caplog.records
+        )
+
+    def test_no_warning_when_only_executing_role_holds_grant(self, session_ctx, remote_state, caplog):
+        blueprint = Blueprint(resources=[res.RoleGrant(role="oncall", to_user="alice", until="2099-12-01T00:00:00Z")])
+        manifest = blueprint.generate_manifest(session_ctx)
+        state = self._remote_with_grant(remote_state, until=None)
+        plan = diff(state, manifest)
+        blueprint._role_grant_grantors[self.URN] = ("SECURITYADMIN",)
+
+        with caplog.at_level(logging.WARNING, logger="snowcap.blueprint"):
+            blueprint._warning_for_nonconforming_plan(session_ctx, plan, manifest=manifest, remote_state=state)
+
+        assert not any("RESET EXPIRATION" in rec.message for rec in caplog.records)
+
+    def test_no_warning_for_temporary_to_permanent_update(self, session_ctx, remote_state, caplog):
+        blueprint = Blueprint(resources=[res.RoleGrant(role="oncall", to_user="alice")])
+        manifest = blueprint.generate_manifest(session_ctx)
+        state = self._remote_with_grant(remote_state, until="2099-12-01T00:00:00Z")
+        plan = diff(state, manifest)
+        blueprint._role_grant_grantors[self.URN] = ("ACCOUNTADMIN",)
+
+        with caplog.at_level(logging.WARNING, logger="snowcap.blueprint"):
+            blueprint._warning_for_nonconforming_plan(session_ctx, plan, manifest=manifest, remote_state=state)
+
+        assert not any("RESET EXPIRATION" in rec.message for rec in caplog.records)
 
 
 class TestRoleGrantExpirationDiffTransitions:
@@ -3194,6 +3294,9 @@ class TestRoleGrantExpirationDiffTransitions:
         change = find_change_by_urn(plan, self.URN)
         assert isinstance(change, UpdateResource)
         assert change.delta == {"has_expiration": False}
+
+        sql = flatten_sql_commands(compile_plan_to_sql(session_ctx, [change]))
+        assert "GRANT ROLE ONCALL TO USER ALICE" in sql
 
     def test_until_change_plans_update(self, session_ctx, remote_state):
         blueprint = Blueprint(resources=[res.RoleGrant(role="oncall", to_user="alice", until="2099-12-15T00:00:00Z")])

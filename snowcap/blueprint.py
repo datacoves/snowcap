@@ -1472,6 +1472,16 @@ def _resource_scope_is_outside_blueprint_scope(resource_type: ResourceType, blue
     return True
 
 
+def _is_expired_until_role_grant(urn: URN, manifest_item: Any, now_utc: str) -> bool:
+    """True when a manifest entry is an explicit RoleGrant whose `until` timestamp has already passed."""
+    if urn.resource_type != ResourceType.ROLE_GRANT:
+        return False
+    if not isinstance(manifest_item, ManifestResource) or manifest_item.implicit:
+        return False
+    until = manifest_item.data.get("until")
+    return until is not None and until <= now_utc
+
+
 class Blueprint:
     def __init__(
         self,
@@ -1506,6 +1516,7 @@ class Blueprint:
         self._staged: list[Resource] = []
         self._root = ResourcePointer(name="ACCOUNT", resource_type=ResourceType.ACCOUNT)
         self._levels: dict[URN, int] = {}  # Store dependency levels
+        self._role_grant_grantors: dict[URN, tuple[str, ...]] = {}
         self.add(resources or [])
 
     @classmethod
@@ -1516,6 +1527,7 @@ class Blueprint:
         blueprint._root = ResourcePointer(name="ACCOUNT", resource_type=ResourceType.ACCOUNT)
         blueprint._finalized = False
         blueprint._levels = {}  # Initialize dependency levels
+        blueprint._role_grant_grantors = {}
         blueprint.add(config.resources or [])
         return blueprint
 
@@ -1531,10 +1543,7 @@ class Blueprint:
                 if change.resource_cls.resource_type == ResourceType.GRANT:
                     exceptions.append(f"Grants cannot be updated (ref: {change.urn})")
 
-            if (
-                isinstance(change, (CreateResource, UpdateResource))
-                and change.urn.resource_type == ResourceType.ROLE_GRANT
-            ):
+            if isinstance(change, UpdateResource) and change.urn.resource_type == ResourceType.ROLE_GRANT:
                 until = change.after.get("until")
                 if until is not None and until <= now_utc:
                     exceptions.append(
@@ -1593,6 +1602,17 @@ class Blueprint:
         # were handed a pre-built one.
         if manifest is not None:
             warnings.extend(future_grant_precedence_warnings(manifest_state_entries(manifest, remote_state)))
+            now_utc = datetime.now(timezone.utc).strftime(GRANT_EXPIRES_ON_FORMAT)
+            remote_urns = set(remote_state.keys()) if remote_state is not None else set()
+            for urn in manifest.urns:
+                if urn in remote_urns:
+                    continue
+                if _is_expired_until_role_grant(urn, manifest[urn], now_utc):
+                    until = manifest[urn].data["until"]
+                    warnings.append(
+                        f"Role grant {urn} has an expired until timestamp ({until}); "
+                        "skipping creation because the grant has already lapsed."
+                    )
         else:
             warnings.extend(future_grant_precedence_warnings(plan_entries(plan)))
 
@@ -1610,6 +1630,28 @@ class Blueprint:
             if isinstance(change, CreateResource) and change.resource_cls.resource_type == ResourceType.ROLE_GRANT:
                 if change.after["role"] in SYSTEM_ROLES:
                     role_grant_to_system = True
+
+            # Snowflake tracks temporary role grant expirations per grantor, so RESET EXPIRATION
+            # only updates grants made by the executing role. Warn when another grantor holds an
+            # active grant of the same role to the same user.
+            if (
+                isinstance(change, UpdateResource)
+                and change.urn.resource_type == ResourceType.ROLE_GRANT
+                and change.delta.get("has_expiration") is not False
+            ):
+                grantors = self._role_grant_grantors.get(change.urn, ())
+                available_roles = session_ctx.get("available_roles", [])
+                exec_role = "SECURITYADMIN" if "SECURITYADMIN" in available_roles else str(session_ctx.get("role", ""))
+                other_grantors = [g for g in grantors if g.upper() != exec_role.upper()]
+                if other_grantors:
+                    grantor_list = ", ".join(other_grantors)
+                    warnings.append(
+                        f"Role grant {change.urn} has active grant(s) from {grantor_list}, "
+                        f"but this update will run as {exec_role}. Snowflake tracks temporary grant "
+                        f"expirations per grantor, so RESET EXPIRATION as {exec_role} will not modify "
+                        f"grants from {grantor_list} and the update may not converge until those grants "
+                        "are revoked or updated by their grantor."
+                    )
 
             # A key pair rotation leaves the prior key valid for a grace period, under a
             # name Snowflake generates. Snowcap doesn't manage that key -- it expires on
@@ -1666,6 +1708,7 @@ class Blueprint:
     def fetch_remote_state(self, session, manifest: Manifest) -> State:
         """Fetch remote state with parallel resource retrieval."""
         state = {}
+        self._role_grant_grantors = {}
         logger = logging.getLogger(__name__)
         session_ctx = data_provider.fetch_session(session)
 
@@ -1770,6 +1813,10 @@ class Blueprint:
                             else:
                                 resource_cls = Resource.resolve_resource_cls(urn.resource_type, data)
                         state[urn] = resource_cls.spec(**data).to_dict(session_ctx["account_edition"])
+                        if urn.resource_type == ResourceType.ROLE_GRANT:
+                            grantors = data_provider.get_role_grant_active_grantors(session, urn.fqn)
+                            if grantors:
+                                self._role_grant_grantors[urn] = grantors
                     # If data is None, resource doesn't exist in Snowflake
                     # Don't add to state - reconciliation will create it
                 except Exception as e:
@@ -1778,9 +1825,18 @@ class Blueprint:
 
         # Check for references that are not in the state
         # Skip params and detailed queries for references - we just need to verify they exist
+        now_utc = datetime.now(timezone.utc).strftime(GRANT_EXPIRES_ON_FORMAT)
         checked_refs = []
         for parent, reference in manifest.refs:
             if reference in manifest.urns or reference in state or reference in checked_refs:
+                continue
+            # An expired-until RoleGrant that is absent remotely will be skipped in diff(),
+            # so deleting its user or role after expiry should not fail the blueprint.
+            if (
+                parent not in state
+                and parent in manifest.urns
+                and _is_expired_until_role_grant(parent, manifest[parent], now_utc)
+            ):
                 continue
             is_public_schema = reference.resource_type == ResourceType.SCHEMA and reference.fqn.name == ResourceName(
                 "PUBLIC"
@@ -3096,6 +3152,7 @@ def diff(remote_state: State, manifest: Manifest) -> list:
         changes.append(DropResource(urn, remote_state[urn]))
 
     # Resources in the manifest but not in remote state should be added
+    now_utc = datetime.now(timezone.utc).strftime(GRANT_EXPIRES_ON_FORMAT)
     for urn in manifest_urns - state_urns:
         manifest_item = manifest[urn]
         if isinstance(manifest_item, ResourcePointer):
@@ -3106,6 +3163,10 @@ def diff(remote_state: State, manifest: Manifest) -> list:
                 suggestions=available_names,
             )
         elif isinstance(manifest_item, ManifestResource) and not manifest_item.implicit:
+            # An expired `until` on a role grant means the desired state is "not granted"
+            # (Snowflake already revoked it and rejects creating a grant in the past).
+            if _is_expired_until_role_grant(urn, manifest_item, now_utc):
+                continue
             changes.append(
                 CreateResource(
                     urn,

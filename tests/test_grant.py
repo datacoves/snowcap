@@ -1077,14 +1077,14 @@ class TestRoleGrantExpiration:
     def test_for_interval(self):
         grant = res.RoleGrant(role="oncall", to_user="alice", for_interval="24 hours")
         assert grant._data.for_interval == "24 HOURS"
-        assert grant._data.has_expiration is True
+        assert grant.to_dict()["has_expiration"] is True
         # The expiration is not part of the grant's identity.
         assert str(URN.from_resource(grant)) == "urn:::role_grant/ONCALL?user=ALICE"
 
     def test_until_is_normalized(self):
         grant = res.RoleGrant(role="oncall", to_user="alice", until="2026-12-01 10:00:00+00:00")
         assert grant._data.until == "2026-12-01T10:00:00Z"
-        assert grant._data.has_expiration is True
+        assert grant.to_dict()["has_expiration"] is True
 
     def test_until_converts_offsets_to_utc(self):
         grant = res.RoleGrant(role="oncall", to_user="alice", until="2026-12-01T10:00:00-07:00")
@@ -1092,7 +1092,7 @@ class TestRoleGrantExpiration:
 
     def test_permanent_grant_has_no_expiration(self):
         grant = res.RoleGrant(role="somerole", to_user="someuser")
-        assert grant._data.has_expiration is False
+        assert grant.to_dict()["has_expiration"] is False
         assert grant._data.for_interval is None
         assert grant._data.until is None
 
@@ -1222,23 +1222,24 @@ class TestRoleGrantExpiration:
         with pytest.raises(TypeError, match="has_expiration"):
             _RoleGrant(role="oncall", to_user="alice", has_expiration=True)
 
-    def test_role_grant_export_omits_derived_has_expiration(self):
+    def test_role_grant_export_omits_null_until_and_preserves_temporary_until(self):
         from snowcap.operations.export import _format_resource_config
 
-        exported = _format_resource_config(
-            parse_URN("urn:::role_grant/ONCALL?user=ALICE"),
-            {
-                "role": "ONCALL",
-                "to_role": None,
-                "to_user": "ALICE",
-                "for_interval": None,
-                "until": "2026-12-01T00:00:00Z",
-                "has_expiration": True,
-            },
+        urn = parse_URN("urn:::role_grant/ONCALL?user=ALICE")
+
+        permanent = _format_resource_config(
+            urn,
+            {"role": "ONCALL", "to_user": "ALICE", "until": None},
             ResourceType.ROLE_GRANT,
         )
-        assert "has_expiration" not in exported
-        assert exported["until"] == "2026-12-01T00:00:00Z"
+        assert permanent == {"role": "ONCALL", "to_user": "ALICE"}
+
+        temporary = _format_resource_config(
+            urn,
+            {"role": "ONCALL", "to_user": "ALICE", "until": "2099-12-01T00:00:00Z"},
+            ResourceType.ROLE_GRANT,
+        )
+        assert temporary == {"role": "ONCALL", "to_user": "ALICE", "until": "2099-12-01T00:00:00Z"}
 
     def test_to_dict_recomputes_has_expiration_after_resolution(self):
         grant = res.RoleGrant(role="oncall", to_user="alice", for_interval="{{ var.interval }}")

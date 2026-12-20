@@ -4128,13 +4128,59 @@ class TestFetchRoleGrantExpiration:
         assert result["until"] == "2099-12-01T10:00:00Z"
 
     def test_naive_datetime_treated_as_utc(self):
-        """The Snowflake connector returns naive datetimes; they are UTC, not local
-        time, so the wall clock carries straight into the canonical Z form."""
+        """Naive datetimes (e.g. from test fixtures) fall back to UTC."""
         from snowcap.data_provider import _grant_expires_on
 
         result = _grant_expires_on({"expires_on": datetime.datetime(2099, 12, 1, 10, 0, 0)})
 
         assert result == "2099-12-01T10:00:00Z"
+
+    def test_session_tz_aware_datetime_converted_to_utc(self):
+        """TIMESTAMP_LTZ rows come back from snowflake-connector-python tz-aware in the
+        session timezone and must convert to UTC rather than keeping wall-clock time."""
+        from snowcap.data_provider import _grant_expires_on
+
+        pacific = datetime.timezone(datetime.timedelta(hours=-7))
+        result = _grant_expires_on({"expires_on": datetime.datetime(2099, 12, 1, 10, 0, 0, tzinfo=pacific)})
+
+        assert result == "2099-12-01T17:00:00Z"
+
+    @patch("snowcap.data_provider.execute")
+    def test_active_grantors_recorded_ignoring_expired_rows(self, mock_execute):
+        """Active grantor roles are tracked per fetched user grant, ignoring expired rows."""
+        from snowcap.data_provider import fetch_role_grant, get_role_grant_active_grantors
+
+        session = MagicMock()
+        fqn = self._user_grant_fqn()
+        mock_execute.return_value = [
+            {
+                "granted_to": "USER",
+                "grantee_name": "ALICE",
+                "granted_by": "SYSADMIN",
+                "expires_on": datetime.datetime(2020, 1, 1, 0, 0, 0),
+            },
+            {
+                "granted_to": "USER",
+                "grantee_name": "ALICE",
+                "granted_by": "ACCOUNTADMIN",
+                "expires_on": None,
+            },
+            {
+                "granted_to": "USER",
+                "grantee_name": "ALICE",
+                "granted_by": "SECURITYADMIN",
+                "expires_on": datetime.datetime(2099, 12, 1, 10, 0, 0),
+            },
+        ]
+
+        result = fetch_role_grant(session, fqn)
+        assert result["until"] is None
+        assert get_role_grant_active_grantors(session, fqn) == ("ACCOUNTADMIN", "SECURITYADMIN")
+
+        # Subsequent fetch finding no active grant clears the cached grantors.
+        mock_execute.return_value = []
+        assert fetch_role_grant(session, fqn) is None
+        assert get_role_grant_active_grantors(session, fqn) == ()
 
     @patch("snowcap.data_provider.execute")
     def test_permanent_grant_until_is_none(self, mock_execute):
@@ -4154,7 +4200,7 @@ class TestFetchRoleGrantExpiration:
 
     @patch("snowcap.data_provider.execute")
     def test_row_without_expires_on_column(self, mock_execute):
-        """An account without the temporary-grants preview has no expires_on column."""
+        """An older account without the expires_on column treats grants as permanent."""
         from snowcap.data_provider import fetch_role_grant
 
         mock_execute.return_value = [

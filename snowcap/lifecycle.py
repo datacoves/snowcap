@@ -592,11 +592,14 @@ def update_role_grant(urn: URN, data: dict, props: Props, after: dict) -> str:
     """
     The SQL for a role grant's expiration delta.
 
-    GRANT ROLE ... TO USER doubles as the update: run again with FOR INTERVAL or UNTIL
-    plus RESET EXPIRATION it sets the expiration to exactly the desired value (without
-    RESET EXPIRATION a permanent grant would stay permanent), and run again with no
-    expiration clause it makes a temporary grant permanent. Grants of a role to another
-    role have no updatable fields.
+    GRANT ROLE ... TO USER doubles as the update. Per Snowflake's re-grant rules, without
+    RESET EXPIRATION the longer lifetime wins and a permanent grant counts as the longest:
+    - Re-running with FOR INTERVAL or UNTIL plus RESET EXPIRATION sets the expiration to
+      exactly the desired value (required to shorten a grant or make a permanent grant
+      temporary).
+    - Re-running with no expiration clause makes an existing temporary grant permanent.
+
+    Grants of a role to another role have no updatable fields.
     """
     if "user" not in urn.fqn.params:
         raise NotImplementedError(f"Cannot update {urn}: grants to a role have no updatable fields")

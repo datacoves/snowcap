@@ -283,10 +283,7 @@ def _parse_role_grant(sql: str):
             "to_role": results["to"] if results["to_type"] == "ROLE" else None,
             "to_user": results["to"] if results["to_type"] == "USER" else None,
         }
-        if "for_interval" in results:
-            parsed["for_interval"] = results["for_interval"]
-        if "until" in results:
-            parsed["until"] = results["until"]
+        parsed.update({k: results[k] for k in ("for_interval", "until") if k in results})
         return parsed
     except pp.ParseException as err:
         raise pp.ParseException("Failed to parse grant") from err

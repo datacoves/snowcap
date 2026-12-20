@@ -637,18 +637,11 @@ def normalize_grant_expiration(value: Union[str, datetime], *, allow_naive_datet
     Config's `until` and the `expires_on` column Snowflake reports are both run through
     this so a plan can compare them as strings. A string must carry a timezone, the same
     rule Snowflake applies to UNTIL. A naive datetime is rejected for config, where it is
-    ambiguous; the connector's expires_on values are naive UTC and pass
-    allow_naive_datetime=True.
+    ambiguous; remote rows (TIMESTAMP_LTZ from the connector, or naive UTC fixtures) may
+    pass allow_naive_datetime=True.
     """
     if isinstance(value, datetime):
         ts = value
-        if ts.tzinfo is None:
-            if allow_naive_datetime:
-                ts = ts.replace(tzinfo=timezone.utc)
-            else:
-                raise ValueError(
-                    f"until must include a timezone designator ('Z' or an offset like '+00:00'), got {value!r}"
-                )
     elif isinstance(value, str):
         text = value.strip()
         if text.upper().endswith("Z"):
@@ -660,12 +653,16 @@ def normalize_grant_expiration(value: Union[str, datetime], *, allow_naive_datet
                 f"until must be a timestamp like '2026-01-01T00:00:00Z' or "
                 f"'2026-01-01 00:00:00+00:00', got {value!r}"
             )
-        if ts.tzinfo is None:
+    else:
+        raise ValueError(f"until must be a timestamp, got {value!r}")
+
+    if ts.tzinfo is None:
+        if isinstance(value, datetime) and allow_naive_datetime:
+            ts = ts.replace(tzinfo=timezone.utc)
+        else:
             raise ValueError(
                 f"until must include a timezone designator ('Z' or an offset like '+00:00'), got {value!r}"
             )
-    else:
-        raise ValueError(f"until must be a timestamp, got {value!r}")
     return ts.astimezone(timezone.utc).strftime(GRANT_EXPIRES_ON_FORMAT)
 
 
@@ -706,7 +703,6 @@ class _RoleGrant(ResourceSpec):
                 raise ValueError("for_interval and until can only be used on a grant of a role to a user")
             if self.for_interval is not None and self.until is not None:
                 raise ValueError("Only one of for_interval or until can be set")
-            self.has_expiration = True
         if isinstance(self.for_interval, str) and string_contains_var(self.for_interval):
             self.for_interval = VarString(self.for_interval)
         if self.for_interval is not None and not isinstance(self.for_interval, VarString):
@@ -747,9 +743,13 @@ class RoleGrant(Resource):
             e.g. "24 HOURS" or "30 MINUTES". Snowflake reports only the absolute
             expiration, so the interval itself is not compared: the grant keeps the
             window it was created with until it lapses, at which point the next apply
-            re-grants it.
+            re-grants it. For the same reason, switching an active grant from `until`
+            to `for_interval` produces no diff until the existing grant lapses.
         until (string): When a grant to a user expires, as a timestamp with a timezone,
-            e.g. "2027-01-01T00:00:00Z". Cannot be combined with for_interval.
+            e.g. "2027-01-01T00:00:00Z". Once the timestamp passes, plans skip creating
+            the grant (with a warning) rather than re-granting or failing; setting a
+            past `until` on a still-active grant raises a plan error. Cannot be combined
+            with for_interval.
 
     Python:
 
