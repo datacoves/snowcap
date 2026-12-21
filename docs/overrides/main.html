@@ -36,8 +36,11 @@
   <meta name="twitter:image" content="{{ config.site_url }}images/og-image.png">
 
   {% if page.is_page %}
-  <meta property="article:published_time" content="{{ page.meta.git_creation_date_localized_raw_iso_date }}">
-  <meta property="article:modified_time" content="{{ page.meta.git_revision_date_localized_raw_iso_date }}">
+  {#- Google wants a timezone on schema dates; noon UTC keeps the same day. #}
+  {%- set published = page.meta.git_creation_date_localized_raw_iso_date ~ "T12:00:00+00:00" %}
+  {%- set modified = page.meta.git_revision_date_localized_raw_iso_date ~ "T12:00:00+00:00" %}
+  <meta property="article:published_time" content="{{ published }}">
+  <meta property="article:modified_time" content="{{ modified }}">
   <script type="application/ld+json">
     {{ {
       "@context": "https://schema.org",
@@ -50,8 +53,8 @@
       "isPartOf": {"@type": "WebSite", "name": config.site_name, "url": config.site_url},
       "author": {"@id": "https://datacoves.com/#organization"},
       "publisher": {"@type": "Organization", "@id": "https://datacoves.com/#organization", "name": "Datacoves", "url": "https://datacoves.com/"},
-      "datePublished": page.meta.git_creation_date_localized_raw_iso_date,
-      "dateModified": page.meta.git_revision_date_localized_raw_iso_date
+      "datePublished": published,
+      "dateModified": modified
     } | tojson }}
   </script>
   {% endif %}
