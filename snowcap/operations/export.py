@@ -147,6 +147,10 @@ def export_resource(
 def _format_resource_config(urn: URN, resource: dict, resource_type: ResourceType) -> dict:
     if resource_type == ResourceType.GRANT:
         return grant_yaml(resource)
+    if resource_type == ResourceType.ROLE_GRANT and resource.get("until") is None:
+        # Omit `until: null` noise on permanent grants, while preserving non-null `until`
+        # on temporary grants so re-applying an export cannot silently promote them to permanent.
+        resource = {k: v for k, v in resource.items() if k != "until"}
     if resource_type == ResourceType.USER_KEY_PAIR:
         # fingerprint and has_expiration are derived from key material and a duration that
         # only config has. Emitting them would produce a block the loader rejects; what an

@@ -1979,6 +1979,81 @@ class TestFetchRoleGrantsToUsersFromAccountUsage:
 
         assert result is None
 
+    @patch("snowcap.data_provider.execute")
+    def test_access_denied_falls_back(self, mock_execute):
+        """Access denied on ACCOUNT_USAGE marks the fallback and returns None."""
+        from snowflake.connector.errors import ProgrammingError
+        from snowcap.client import ACCESS_CONTROL_ERR
+        from snowcap.data_provider import (
+            _fetch_role_grants_to_users_from_account_usage,
+            _ACCOUNT_USAGE_FALLBACK_CACHE,
+        )
+
+        mock_execute.side_effect = ProgrammingError(errno=ACCESS_CONTROL_ERR)
+        mock_session = MagicMock()
+
+        assert _fetch_role_grants_to_users_from_account_usage(mock_session) is None
+        assert _ACCOUNT_USAGE_FALLBACK_CACHE.get(id(mock_session)) is True
+        assert mock_execute.call_count == 1
+
+    @patch("snowcap.data_provider.execute")
+    def test_unexpected_error_code_falls_back(self, mock_execute):
+        """A ProgrammingError that is neither missing-column nor access-denied falls back."""
+        from snowflake.connector.errors import ProgrammingError
+        from snowcap.data_provider import (
+            _fetch_role_grants_to_users_from_account_usage,
+            _ACCOUNT_USAGE_FALLBACK_CACHE,
+        )
+
+        mock_execute.side_effect = ProgrammingError(errno=999999, msg="something else")
+        mock_session = MagicMock()
+
+        assert _fetch_role_grants_to_users_from_account_usage(mock_session) is None
+        assert _ACCOUNT_USAGE_FALLBACK_CACHE.get(id(mock_session)) is True
+        assert mock_execute.call_count == 1
+
+    @patch("snowcap.data_provider.execute")
+    def test_retry_failure_falls_back(self, mock_execute):
+        """If the retry without EXPIRES_ON also fails, fall back to SHOW queries."""
+        from snowflake.connector.errors import ProgrammingError
+        from snowcap.client import INVALID_COLUMN_ERR
+        from snowcap.data_provider import (
+            _fetch_role_grants_to_users_from_account_usage,
+            _ACCOUNT_USAGE_FALLBACK_CACHE,
+        )
+
+        mock_execute.side_effect = [
+            ProgrammingError(errno=INVALID_COLUMN_ERR),
+            Exception("retry boom"),
+        ]
+        mock_session = MagicMock()
+
+        assert _fetch_role_grants_to_users_from_account_usage(mock_session) is None
+        assert _ACCOUNT_USAGE_FALLBACK_CACHE.get(id(mock_session)) is True
+        assert mock_execute.call_count == 2
+
+    @patch("snowcap.data_provider.execute")
+    def test_retried_query_strips_expires_on_but_keeps_base_columns(self, mock_execute):
+        """The retry query is built from the column list: EXPIRES_ON is gone and the
+        base columns survive regardless of formatting."""
+        from snowflake.connector.errors import ProgrammingError
+        from snowcap.client import INVALID_COLUMN_ERR
+        from snowcap.data_provider import _fetch_role_grants_to_users_from_account_usage
+
+        mock_execute.side_effect = [
+            ProgrammingError(errno=INVALID_COLUMN_ERR),
+            [],
+        ]
+
+        _fetch_role_grants_to_users_from_account_usage(MagicMock())
+
+        first_sql = mock_execute.call_args_list[0][0][1]
+        retry_sql = mock_execute.call_args_list[1][0][1]
+        assert "EXPIRES_ON" in first_sql
+        assert "EXPIRES_ON" not in retry_sql
+        for column in ("CREATED_ON", "ROLE", "GRANTED_TO", "GRANTEE_NAME", "GRANTED_BY"):
+            assert column in retry_sql
+
 
 class TestShouldUseAccountUsage:
     """Tests for _should_use_account_usage helper function."""
@@ -4025,3 +4100,340 @@ def test_policy_references_escape_apostrophe(mock_execute):
     sql = mock_execute.call_args[0][1]
     assert "REF_ENTITY_NAME => 'GOVERNANCE.TAGS.\\\"ops''s tag\\\"'" in sql
     assert "= 'GOVERNANCE.POLICIES.OPS''S_MASK'" in sql
+
+
+class TestFetchRoleGrantExpiration:
+    """expires_on handling in fetch_role_grant and the ACCOUNT_USAGE path."""
+
+    def _user_grant_fqn(self):
+        return FQN(name=ResourceName("MY_ROLE"), params={"user": "ALICE"})
+
+    @patch("snowcap.data_provider.execute")
+    def test_temporary_grant_until_normalized(self, mock_execute):
+        """SHOW GRANTS OF ROLE reports expires_on; it must land in the fetch as `until`
+        in the same canonical form config uses."""
+        from snowcap.data_provider import fetch_role_grant
+
+        mock_execute.return_value = [
+            {
+                "granted_to": "USER",
+                "grantee_name": "ALICE",
+                "expires_on": datetime.datetime(2099, 12, 1, 10, 0, 0),
+            }
+        ]
+
+        result = fetch_role_grant(MagicMock(), self._user_grant_fqn())
+
+        assert result["to_user"] == "ALICE"
+        assert result["until"] == "2099-12-01T10:00:00Z"
+
+    def test_naive_datetime_treated_as_utc(self):
+        """Naive datetimes (e.g. from test fixtures) fall back to UTC."""
+        from snowcap.data_provider import _grant_expires_on
+
+        result = _grant_expires_on({"expires_on": datetime.datetime(2099, 12, 1, 10, 0, 0)})
+
+        assert result == "2099-12-01T10:00:00Z"
+
+    def test_session_tz_aware_datetime_converted_to_utc(self):
+        """TIMESTAMP_LTZ rows come back from snowflake-connector-python tz-aware in the
+        session timezone and must convert to UTC rather than keeping wall-clock time."""
+        from snowcap.data_provider import _grant_expires_on
+
+        pacific = datetime.timezone(datetime.timedelta(hours=-7))
+        result = _grant_expires_on({"expires_on": datetime.datetime(2099, 12, 1, 10, 0, 0, tzinfo=pacific)})
+
+        assert result == "2099-12-01T17:00:00Z"
+
+    @patch("snowcap.data_provider.execute")
+    def test_active_grantors_recorded_ignoring_expired_rows(self, mock_execute):
+        """Active grantor roles are tracked per fetched user grant, ignoring expired rows."""
+        from snowcap.data_provider import fetch_role_grant, get_role_grant_active_grantors
+
+        session = MagicMock()
+        fqn = self._user_grant_fqn()
+        mock_execute.return_value = [
+            {
+                "granted_to": "USER",
+                "grantee_name": "ALICE",
+                "granted_by": "SYSADMIN",
+                "expires_on": datetime.datetime(2020, 1, 1, 0, 0, 0),
+            },
+            {
+                "granted_to": "USER",
+                "grantee_name": "ALICE",
+                "granted_by": "ACCOUNTADMIN",
+                "expires_on": None,
+            },
+            {
+                "granted_to": "USER",
+                "grantee_name": "ALICE",
+                "granted_by": "SECURITYADMIN",
+                "expires_on": datetime.datetime(2099, 12, 1, 10, 0, 0),
+            },
+        ]
+
+        result = fetch_role_grant(session, fqn)
+        assert result["until"] is None
+        assert get_role_grant_active_grantors(session, fqn) == ("ACCOUNTADMIN", "SECURITYADMIN")
+
+        # Subsequent fetch finding no active grant clears the cached grantors.
+        mock_execute.return_value = []
+        assert fetch_role_grant(session, fqn) is None
+        assert get_role_grant_active_grantors(session, fqn) == ()
+
+    @patch("snowcap.data_provider.execute")
+    def test_permanent_grant_until_is_none(self, mock_execute):
+        from snowcap.data_provider import fetch_role_grant
+
+        mock_execute.return_value = [
+            {
+                "granted_to": "USER",
+                "grantee_name": "ALICE",
+                "expires_on": None,
+            }
+        ]
+
+        result = fetch_role_grant(MagicMock(), self._user_grant_fqn())
+
+        assert result["until"] is None
+
+    @patch("snowcap.data_provider.execute")
+    def test_row_without_expires_on_column(self, mock_execute):
+        """An older account without the expires_on column treats grants as permanent."""
+        from snowcap.data_provider import fetch_role_grant
+
+        mock_execute.return_value = [
+            {
+                "granted_to": "USER",
+                "grantee_name": "ALICE",
+            }
+        ]
+
+        result = fetch_role_grant(MagicMock(), self._user_grant_fqn())
+
+        assert result["until"] is None
+
+    @patch("snowcap.data_provider.execute")
+    def test_expired_grant_treated_as_gone(self, mock_execute):
+        """A row whose expiration already passed is a dead grant, not live state."""
+        from snowcap.data_provider import fetch_role_grant
+
+        mock_execute.return_value = [
+            {
+                "granted_to": "USER",
+                "grantee_name": "ALICE",
+                "expires_on": datetime.datetime(2020, 1, 1, 0, 0, 0),
+            }
+        ]
+
+        assert fetch_role_grant(MagicMock(), self._user_grant_fqn()) is None
+
+    @patch("snowcap.data_provider.execute")
+    def test_expired_grant_in_account_usage_cache(self, mock_execute):
+        """The GRANTS_TO_USERS cache path applies the same expired-row rule."""
+        from snowcap.data_provider import _ACCOUNT_USAGE_USER_GRANTS_CACHE, fetch_role_grant
+
+        session = MagicMock()
+        _ACCOUNT_USAGE_USER_GRANTS_CACHE[id(session)] = [
+            {
+                "role": "MY_ROLE",
+                "grantee_name": "ALICE",
+                "expires_on": datetime.datetime(2020, 1, 1, 0, 0, 0),
+            }
+        ]
+        try:
+            assert fetch_role_grant(session, self._user_grant_fqn()) is None
+        finally:
+            del _ACCOUNT_USAGE_USER_GRANTS_CACHE[id(session)]
+
+    @patch("snowcap.data_provider.execute")
+    def test_account_usage_rows_carry_expires_on(self, mock_execute):
+        """GRANTS_TO_USERS rows are normalized with their expires_on value."""
+        from snowcap.data_provider import _fetch_role_grants_to_users_from_account_usage
+
+        expires = datetime.datetime(2099, 12, 1, 10, 0, 0)
+        mock_execute.return_value = [
+            {
+                "CREATED_ON": datetime.datetime(2024, 1, 1, 12, 0, 0),
+                "ROLE": "MY_ROLE",
+                "GRANTED_TO": "USER",
+                "GRANTEE_NAME": "ALICE",
+                "GRANTED_BY": "SECURITYADMIN",
+                "EXPIRES_ON": expires,
+            }
+        ]
+
+        result = _fetch_role_grants_to_users_from_account_usage(MagicMock())
+
+        assert result[0]["expires_on"] == expires
+
+    @patch("snowcap.data_provider.execute")
+    def test_account_usage_retries_without_expires_on(self, mock_execute):
+        """An account lacking the EXPIRES_ON column retries without it and reports
+        permanent grants rather than falling back to SHOW entirely."""
+        from snowflake.connector.errors import ProgrammingError
+
+        from snowcap.client import INVALID_COLUMN_ERR
+        from snowcap.data_provider import _fetch_role_grants_to_users_from_account_usage
+
+        mock_execute.side_effect = [
+            ProgrammingError(errno=INVALID_COLUMN_ERR),
+            [
+                {
+                    "CREATED_ON": datetime.datetime(2024, 1, 1, 12, 0, 0),
+                    "ROLE": "MY_ROLE",
+                    "GRANTED_TO": "USER",
+                    "GRANTEE_NAME": "ALICE",
+                    "GRANTED_BY": "SECURITYADMIN",
+                }
+            ],
+        ]
+
+        result = _fetch_role_grants_to_users_from_account_usage(MagicMock())
+
+        assert mock_execute.call_count == 2
+        assert "EXPIRES_ON" not in mock_execute.call_args_list[1][0][1]
+        assert result[0]["expires_on"] is None
+
+    @patch("snowcap.data_provider.execute")
+    def test_expired_row_followed_by_active_row_in_show_grants(self, mock_execute):
+        """An expired row must not hide a subsequent active grant for the same user."""
+        from snowcap.data_provider import fetch_role_grant
+
+        mock_execute.return_value = [
+            {
+                "granted_to": "USER",
+                "grantee_name": "ALICE",
+                "expires_on": datetime.datetime(2020, 1, 1, 0, 0, 0),
+            },
+            {
+                "granted_to": "USER",
+                "grantee_name": "ALICE",
+                "expires_on": datetime.datetime(2099, 12, 1, 10, 0, 0),
+            },
+        ]
+
+        result = fetch_role_grant(MagicMock(), self._user_grant_fqn())
+
+        assert result["until"] == "2099-12-01T10:00:00Z"
+
+    @patch("snowcap.data_provider.execute")
+    def test_multiple_active_rows_prefer_permanent_then_latest_until(self, mock_execute):
+        """With multiple active grants to the same user, effective access lasts as long
+        as the longest-lived grant (permanent > later until)."""
+        from snowcap.data_provider import fetch_role_grant
+
+        mock_execute.return_value = [
+            {
+                "granted_to": "USER",
+                "grantee_name": "ALICE",
+                "expires_on": datetime.datetime(2099, 1, 1, 0, 0, 0),
+            },
+            {
+                "granted_to": "USER",
+                "grantee_name": "ALICE",
+                "expires_on": datetime.datetime(2099, 12, 1, 0, 0, 0),
+            },
+        ]
+        assert fetch_role_grant(MagicMock(), self._user_grant_fqn())["until"] == "2099-12-01T00:00:00Z"
+
+        mock_execute.return_value.append(
+            {
+                "granted_to": "USER",
+                "grantee_name": "ALICE",
+                "expires_on": None,
+            }
+        )
+        assert fetch_role_grant(MagicMock(), self._user_grant_fqn())["until"] is None
+
+    @patch("snowcap.data_provider.execute")
+    def test_expired_account_usage_row_falls_through_to_show_grants(self, mock_execute):
+        """If ACCOUNT_USAGE only has a stale expired row, fall through to SHOW GRANTS so
+        a fresh re-grant within the ACCOUNT_USAGE lag window is still seen."""
+        from snowcap.data_provider import _ACCOUNT_USAGE_USER_GRANTS_CACHE, fetch_role_grant
+
+        session = MagicMock()
+        _ACCOUNT_USAGE_USER_GRANTS_CACHE[id(session)] = [
+            {
+                "role": "MY_ROLE",
+                "grantee_name": "ALICE",
+                "expires_on": datetime.datetime(2020, 1, 1, 0, 0, 0),
+            }
+        ]
+        mock_execute.return_value = [
+            {
+                "granted_to": "USER",
+                "grantee_name": "ALICE",
+                "expires_on": datetime.datetime(2099, 12, 1, 10, 0, 0),
+            }
+        ]
+        try:
+            result = fetch_role_grant(session, self._user_grant_fqn())
+        finally:
+            del _ACCOUNT_USAGE_USER_GRANTS_CACHE[id(session)]
+
+        assert result["until"] == "2099-12-01T10:00:00Z"
+        assert mock_execute.call_count == 1
+
+    @patch("snowcap.data_provider._fetch_role_grants_to_users_from_account_usage")
+    @patch("snowcap.data_provider._fetch_grants_from_account_usage")
+    @patch("snowcap.data_provider._should_use_account_usage", return_value=True)
+    @patch("snowcap.data_provider.execute")
+    def test_list_role_grants_skips_expired_rows_from_account_usage(
+        self, mock_execute, _mock_use_au, mock_au_roles, mock_au_users
+    ):
+        """list_role_grants skips expired GRANTS_TO_USERS rows so export and sync do not
+        emit dead grants that fetch_role_grant treats as absent."""
+        from snowcap.data_provider import list_role_grants
+
+        mock_execute.return_value = [{"name": "ONCALL"}]
+        mock_au_roles.return_value = []
+        mock_au_users.return_value = [
+            {"role": "ONCALL", "grantee_name": "EXPIRED_USER", "expires_on": datetime.datetime(2020, 1, 1, 0, 0, 0)},
+            {"role": "ONCALL", "grantee_name": "ACTIVE_USER", "expires_on": datetime.datetime(2099, 1, 1, 0, 0, 0)},
+            {"role": "ONCALL", "grantee_name": "PERM_USER", "expires_on": None},
+        ]
+
+        fqns = list_role_grants(MagicMock(), use_account_usage=True)
+
+        assert sorted(fqn.params["user"] for fqn in fqns) == ["ACTIVE_USER", "PERM_USER"]
+
+    @patch("snowcap.data_provider.execute_in_parallel")
+    @patch("snowcap.data_provider._should_use_account_usage", return_value=False)
+    @patch("snowcap.data_provider.execute")
+    def test_list_role_grants_skips_expired_rows_from_show_grants(
+        self, mock_execute, _mock_use_au, mock_execute_parallel
+    ):
+        """list_role_grants skips expired user rows in the SHOW GRANTS OF ROLE fallback."""
+        from snowcap.data_provider import list_role_grants
+
+        mock_execute.return_value = [{"name": "ONCALL"}]
+        mock_execute_parallel.return_value = [
+            (
+                ResourceName("ONCALL"),
+                [
+                    {
+                        "granted_to": "USER",
+                        "grantee_name": "EXPIRED_USER",
+                        "expires_on": datetime.datetime(2020, 1, 1, 0, 0, 0),
+                    },
+                    {
+                        "granted_to": "USER",
+                        "grantee_name": "ACTIVE_USER",
+                        "expires_on": datetime.datetime(2099, 1, 1, 0, 0, 0),
+                    },
+                    {
+                        "granted_to": "ROLE",
+                        "grantee_name": "PARENT_ROLE",
+                    },
+                ],
+            )
+        ]
+
+        fqns = list_role_grants(MagicMock(), use_account_usage=False)
+
+        assert fqns == [
+            FQN(name=ResourceName("ONCALL"), params={"user": "ACTIVE_USER"}),
+            FQN(name=ResourceName("ONCALL"), params={"role": "PARENT_ROLE"}),
+        ]
