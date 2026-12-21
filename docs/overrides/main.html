@@ -6,6 +6,17 @@
   </a>
 {% endblock %}
 
+{% block htmltitle %}
+  {#- Material's default ("Task - Snowcap", or just "Snowcap" on the home page) is too short to say what the page is. -#}
+  {% if page and page.is_homepage %}
+  <title>Snowcap: Snowflake Infrastructure as Code</title>
+  {% elif page and page.url.startswith("resources/") %}
+  <title>Snowflake {{ page.title | striptags }} as Code - {{ config.site_name }}</title>
+  {% else %}
+  {{ super() }}
+  {% endif %}
+{% endblock %}
+
 {% block extrahead %}
   {% set description = (page.meta and page.meta.description) or config.site_description %}
   <!-- Open Graph / Social Media -->
@@ -25,6 +36,8 @@
   <meta name="twitter:image" content="{{ config.site_url }}images/og-image.png">
 
   {% if page.is_page %}
+  <meta property="article:published_time" content="{{ page.meta.git_creation_date_localized_raw_iso_date }}">
+  <meta property="article:modified_time" content="{{ page.meta.git_revision_date_localized_raw_iso_date }}">
   <script type="application/ld+json">
     {{ {
       "@context": "https://schema.org",
@@ -35,7 +48,10 @@
       "image": config.site_url ~ "images/og-image.png",
       "inLanguage": "en",
       "isPartOf": {"@type": "WebSite", "name": config.site_name, "url": config.site_url},
-      "publisher": {"@type": "Organization", "name": "Datacoves", "url": "https://datacoves.com"}
+      "author": {"@id": "https://datacoves.com/#organization"},
+      "publisher": {"@type": "Organization", "@id": "https://datacoves.com/#organization", "name": "Datacoves", "url": "https://datacoves.com/"},
+      "datePublished": page.meta.git_creation_date_localized_raw_iso_date,
+      "dateModified": page.meta.git_revision_date_localized_raw_iso_date
     } | tojson }}
   </script>
   {% endif %}

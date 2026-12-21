@@ -45,6 +45,12 @@ extra:
 
 plugins:
   - search
+  # Publish and modified dates from git history, for the TechArticle schema in
+  # docs/overrides/main.html. Needs the full history (fetch-depth: 0 in docs.yml).
+  - git-revision-date-localized:
+      type: iso_date
+      enable_creation_date: true
+      fallback_to_build_date: true
   - llmstxt:
       full_output: llms-full.txt
       sections:

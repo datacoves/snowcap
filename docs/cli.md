@@ -222,7 +222,7 @@ jobs:
       - run: snowcap apply --plan plan.json
 ```
 
-**Note:** The `environment: production` line pauses the job for approval, but only if you configure the environment in GitHub first. Go to **Settings → Environments → New environment**, create `production`, and enable **Required reviewers**. See [GitHub's environment documentation](https://docs.github.com/en/actions/deployment/targeting-different-environments/using-environments-for-deployment) for details.
+**Note:** The `environment: production` line pauses the job for approval, but only if you configure the environment in GitHub first. Go to **Settings → Environments → New environment**, create `production`, and enable **Required reviewers**. See [GitHub's environment documentation](https://docs.github.com/en/actions/how-tos/deploy/configure-and-manage-deployments/manage-environments) for details.
 
 ## Resource Type Labels
 

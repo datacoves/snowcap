@@ -258,7 +258,7 @@ tag_masking_policy_references:
 !!! warning "Create policies for all data types you use"
     You need a separate masking policy for each distinct data type in your schema. If a tagged column's data type doesn't have a matching policy, the column will **not** be masked.
 
-    Audit your schema's data types and create policies accordingly. See [Snowflake Data Types](https://docs.snowflake.com/en/sql-reference/data-types){:target="_blank"} for the complete list.
+    Audit your schema's data types and create policies accordingly. See [Snowflake Data Types](https://docs.snowflake.com/en/sql-reference-data-types){:target="_blank"} for the complete list.
 
 ### Step 6: Grant Unmask Roles to Functional Roles
 
@@ -510,7 +510,7 @@ ALTER TABLE analytics.staging.stg_customers
 
 ### Option 4: At Creation Time (dbt Contracts and Constraints)
 
-To close the unmasked window described in Option 2, apply the tag *as part of the `CREATE TABLE` statement* rather than in a post-hook. dbt supports this through [model contracts](https://docs.getdbt.com/docs/collaborate/govern/model-contracts){:target="_blank"} and a `custom` column constraint that renders the tag inline.
+To close the unmasked window described in Option 2, apply the tag *as part of the `CREATE TABLE` statement* rather than in a post-hook. dbt supports this through [model contracts](https://docs.getdbt.com/docs/mesh/govern/model-contracts){:target="_blank"} and a `custom` column constraint that renders the tag inline.
 
 Snowcap still owns the tag and the masking policies (Steps 1 through 5). dbt only applies the tag to the column, and it does so atomically when the table is built:
 
